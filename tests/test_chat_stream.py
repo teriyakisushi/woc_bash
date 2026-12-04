@@ -65,5 +65,28 @@ class ChatStreamTest(unittest.TestCase):
         self.assertIn("正文", final)
 
 
+class SearchGuardTest(unittest.TestCase):
+    def test_marker_at_line_start_hides_itself_and_the_query(self):
+        guard = chat._SearchGuard()
+        self.assertEqual(guard.feed("text\n#SEARCH: query"), "text\n")
+        self.assertTrue(guard.hit)
+        self.assertEqual(guard.feed(" and more"), "")
+        self.assertEqual(guard.finish(), "")
+
+    def test_prefix_that_never_completes_is_flushed(self):
+        guard = chat._SearchGuard()
+        self.assertEqual(guard.feed("hello\n#SEA"), "hello\n")
+        self.assertFalse(guard.hit)
+        self.assertEqual(guard.finish(), "#SEA")
+
+    def test_blank_lines_and_indent_do_not_swallow_text(self):
+        guard = chat._SearchGuard()
+        self.assertEqual(guard.feed("\n  #SEARCH: q"), "\n")
+        self.assertTrue(guard.hit)
+        guard = chat._SearchGuard()
+        self.assertEqual(guard.feed("  #SEE you\n"), "  #SEE you\n")
+        self.assertFalse(guard.hit)
+
+
 if __name__ == "__main__":
     unittest.main()

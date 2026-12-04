@@ -474,6 +474,47 @@ class ChatSearchTest(unittest.TestCase):
         _out, _err, _llm, found = self.run_chat(["问题"], [], llm=llm)
         self.assertEqual(found, ["current version of genshin impact"])
 
+    def test_marker_after_prose_is_still_a_search(self):
+        # 模型先说一句"我再查一下"，再另起一行写标记：StreamFilter 已经
+        # 锁死 COMMAND，标记不能上屏，也不能当成正文写进历史。
+        llm = ChunkedFakeLLM([
+            (StreamMode.COMMAND,
+             ["You're right, let me check again.\n\n", "#SEARCH:",
+              " genshin impact latest version"]),
+            (StreamMode.CHAT, ["It is 6.0.\n"]),
+        ])
+        out, err, _llm, found = self.run_chat(["问题"], [], llm=llm)
+        self.assertEqual(found, ["genshin impact latest version"])
+        self.assertNotIn("#SEARCH", out, "标记不能当成正文上屏")
+        self.assertIn("let me check again", out)
+        self.assertIn("It is 6.0.", out)
+        self.assertIn("Sources: [1] example.com", err)
+        second = llm.calls[1]
+        self.assertEqual(second[-2]["content"],
+                         "#SEARCH: genshin impact latest version")
+        self.assertIn("<search_results", second[-1]["content"])
+
+    def test_marker_after_prose_with_query_on_next_line(self):
+        llm = ChunkedFakeLLM([
+            (StreamMode.COMMAND,
+             ["Let me look that up.\n", "#SEARCH:\n", "gitea latest release"]),
+            (StreamMode.CHAT, ["It is 1.26.\n"]),
+        ])
+        out, _err, _llm, found = self.run_chat(["问题"], [], llm=llm)
+        self.assertEqual(found, ["gitea latest release"])
+        self.assertNotIn("#SEARCH", out)
+        self.assertIn("It is 1.26.", out)
+
+    def test_marker_in_the_middle_of_a_line_is_plain_text(self):
+        # 行首才是控制语义；正文里顺带提到 #SEARCH: 不能触发搜索。
+        llm = ChunkedFakeLLM([
+            (StreamMode.COMMAND,
+             ["Use #SEARCH: query to ask for a search.\n"]),
+        ])
+        out, _err, _llm, found = self.run_chat(["问题"], [], llm=llm)
+        self.assertEqual(found, [])
+        self.assertIn("#SEARCH: query", out)
+
     def test_hit_list_is_silent_by_default(self):
         _out, err, _llm, _found = self.run_chat(
             ["问题"],
@@ -509,6 +550,29 @@ class ChatSearchTest(unittest.TestCase):
         self.assertEqual(found, ["第一次"])
         self.assertEqual(len(llm.calls), 2)
         self.assertIn("search limit", err)
+
+    def test_prose_answer_survives_the_search_limit(self):
+        # 搜过一次、轮次用尽时模型又想说"我再搜一下"：标记要藏起来，
+        # 但标记之前那段回答不能跟着用户的提问一起丢掉。
+        out, err, _llm, found = self.run_chat(
+            ["问题"],
+            [(StreamMode.SEARCH, "#SEARCH: 第一次"),
+             (StreamMode.COMMAND, "据我所知……\n#SEARCH: 第二次")],
+            cfg=make_cfg(search={"max_searches": 1}))
+        self.assertEqual(found, ["第一次"])
+        self.assertIn("search limit", err)
+        self.assertIn("据我所知", out)
+        self.assertNotIn("#SEARCH", out)
+
+    def test_prose_answer_survives_no_search_flag(self):
+        out, err, llm, found = self.run_chat(
+            ["--no-search", "问题"],
+            [(StreamMode.COMMAND, "据我所知……\n#SEARCH: 不该执行")])
+        self.assertEqual(found, [])
+        self.assertEqual(len(llm.calls), 1)
+        self.assertIn("据我所知", out)
+        self.assertNotIn("#SEARCH", out)
+        self.assertIn("autonomous search is off", err)
 
     def test_search_failure_is_degraded_not_fatal(self):
         out, _err, llm, found = self.run_chat(

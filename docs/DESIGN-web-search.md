@@ -271,6 +271,30 @@ summary: ...
 
 **测试**：`tests/test_search.py` 的 `DeriveQueryTest` / `QueryByLlmTest` / `QueryByLlmConfigTest`。
 
+### 8.6 正文之后才写的 `#SEARCH:` 不触发搜索
+
+**失败形态**：回答"out of date"之后，模型先写一段 "You're right — let me search again."，
+再另起一行 `#SEARCH: Genshin Impact latest version update`。标记原样上屏、没有发出
+搜索请求，还被写进历史；下一轮模型看到自己"搜过"却没有 `<search_results>`，
+就回答"这一轮已经搜过了"。
+
+**根因**：`StreamFilter` 只在流的开头判一次模式。开头是普通正文就锁死 `COMMAND`，
+之后出现的标记只是正文；`on_chunk` 照样上屏，历史也照样记下。
+
+**修复**（都在 `woc/cli/chat.py`，不动 `StreamFilter`）：
+
+- 新增 `_SearchGuard`：流式输出的每个行首扣住可能长成 `#SEARCH:` 的字符，长成就吞掉
+  标记及其后的内容并返回 `SEARCH` 模式，长不成立刻放行；
+- `_split_search()` 改为在任意行首找标记，query 取同一行剩余，或下一行第一个非空行；
+- 不能搜（`--no-search` / `max_searches` 用尽）时，标记前已经上屏的正文照常写进
+  历史并打印来源，不再把用户的提问和这段回答一起回滚。
+
+**为什么不动过滤器**：`wocc` 的 `#STEP:` 语义与 chat 不同（启动后是粘性的，粘住之后
+裸命令也算 step），改判模式会波及两个入口。守卫只在 chat 的渲染路径上生效。
+
+**教训**："开头才算控制标记"是过滤器的实现细节，不是协议。凡是模型可能在任何位置
+写标记的地方，都要在真正消费那次输出时再判一次。
+
 ## 9. 验收
 
 1. `compileall` + `unittest discover -s tests` 全绿（live 用例默认 skip）。

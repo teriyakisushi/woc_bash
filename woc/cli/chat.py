@@ -20,30 +20,93 @@ contents are provided.
 SEARCH_COMMAND = ":search"
 
 
-def _stream_once(messages, cfg, alias, colors, can_search, status):
-    """流式请求一轮并渲染，返回（上屏文本，流式模式，完整文本）。
+class _SearchGuard:
+    """行首的 #SEARCH: 守卫：把它挡在屏幕和历史之外。
+
+    llm.StreamFilter 只在流开头判模式。模型先说一段话、再另起一行写标记时，
+    它会先锁死 COMMAND，标记随后当作正文上屏、还会写进历史，下一轮模型
+    看到自己"搜过"却找不到结果，就会拒绝再搜。这里在行首扣住可能长成
+    标记的字符：长成就吞掉整行和它后面的内容，长不成就立刻放行。
+    """
+
+    def __init__(self):
+        self.hold = ""
+        self.at_line_start = True
+        self.hit = False
+
+    def feed(self, text):
+        """吃掉一段增量，返回可以上屏的部分。"""
+        out = []
+        for char in text:
+            if self.hit:
+                break
+            if not self.at_line_start:
+                out.append(char)
+                if char == "\n":
+                    self.at_line_start = True
+                continue
+            self.hold += char
+            stripped = self.hold.lstrip(" \t")
+            if stripped == StreamFilter.SEARCH_MARKER:
+                self.hit = True
+                self.hold = ""
+                break
+            if char == "\n":
+                out.append(self.hold)      # 整行空白，不是标记
+                self.hold = ""
+                continue
+            if StreamFilter.SEARCH_MARKER.startswith(stripped):
+                continue                    # 还可能是标记前缀，先扣着
+            out.append(self.hold)
+            self.hold = ""
+            self.at_line_start = False
+        return "".join(out)
+
+    def finish(self):
+        """流结束时把还没长成标记的那截交出来。"""
+        text, self.hold = self.hold, ""
+        return "" if self.hit else text
+
+
+def _stream_once(messages, cfg, alias, colors, status):
+    """流式请求一轮并渲染，返回（上屏正文，流式模式，完整文本）。
 
     两个文本不一样，别混用：
-    - 上屏文本 = on_chunk 收到的片段拼接，用于写历史/判断空回答；
-    - 完整文本 = `call_llm_messages_stream()` 的返回值（即 StreamFilter.acc），
-      **以标记开头**。标记本身会被过滤器吃掉、不会进 on_chunk —— 真实 SSE
-      经常把 `#SEARCH:` 单独送一块，这时候拼接结果里根本没有标记，拿它解析
+    - 上屏正文 = 真正写给用户的内容，用于写历史/判断空回答；
+    - 完整文本 = call_llm_messages_stream() 的返回值（即 StreamFilter.acc），
+      以标记开头。标记本身会被过滤器吃掉、不会进 on_chunk —— 真实 SSE
+      经常把 #SEARCH: 单独送一块，这时候拼接结果里根本没有标记，拿它解析
       搜索词就会得到空串。
 
-    `#SEARCH:` 永远不当作正文本上屏：能不能搜由调用方决定，标记本身对用户
+    #SEARCH: 永远不当作正文本上屏：能不能搜由调用方决定，标记本身对用户
     没有意义。on_mode 必须先于 on_chunk 到达，否则标记后的第一段正文已经
     写进 stdout 了（见 woc/llm.py 里 _maybe_report_mode 的位置）。
+
+    模型先说一段话、再另起一行写标记时，过滤器已经锁死 COMMAND，on_mode
+    不会再来第二次；这种情况下由 _SearchGuard 在行首把标记截下来，并把
+    mode 改成 SEARCH。
     """
     state = {"suppress": False, "mode": None}
-    chunks = []
+    shown = []           # 真正上屏的正文：用于写历史、判断空回答
+    guard = _SearchGuard()
 
     def write(text):
         sys.stdout.write(text)
         sys.stdout.flush()
 
-    # `write` 拿到的就是该上屏的字节：完整行已带换行，长行里的半截没有。
+    # write 拿到的就是该上屏的字节：完整行已带换行，长行里的半截没有。
     renderer = MarkdownStream(colors, write, sanitize=strip_dsml)
     spin = Spinner(f"[{alias}] Thinking", enabled=spinner_enabled(cfg))
+
+    def emit(text):
+        if not text:
+            return
+        if not status["started"]:
+            status["started"] = True
+            spin.stop()          # 先清掉 loading 行，再往 stdout 写正文
+            write("\n" + colors("[assistant] ", C.GREEN, C.BOLD))
+        shown.append(text)
+        renderer.feed(text)
 
     def on_mode(mode):
         state["mode"] = mode
@@ -52,14 +115,16 @@ def _stream_once(messages, cfg, alias, colors, can_search, status):
             spin.stop()
 
     def on_chunk(text):
-        chunks.append(text)
+        if not text:
+            return
         if state["suppress"]:
             return
-        if not status["started"]:
-            status["started"] = True
-            spin.stop()          # 先清掉 loading 行，再往 stdout 写正文
-            write("\n" + colors("[assistant] ", C.GREEN, C.BOLD))
-        renderer.feed(text)
+        visible = guard.feed(text)
+        if guard.hit:
+            state["mode"] = StreamMode.SEARCH
+            state["suppress"] = True
+            spin.stop()
+        emit(visible)
 
     spin.start()
     try:
@@ -69,29 +134,32 @@ def _stream_once(messages, cfg, alias, colors, can_search, status):
     finally:
         spin.stop()
 
+    if not guard.hit:
+        emit(guard.finish())     # 行尾那截没长成标记，照常上屏
     renderer.finish()
-    return strip_dsml("".join(chunks)), state["mode"], strip_dsml(raw)
+    return strip_dsml("".join(shown)), state["mode"], strip_dsml(raw)
 
 
 def _split_search(text):
-    """把 `#SEARCH: query` 拆成（搜索词，标记后面的正文）。
+    """在任意行首找 #SEARCH:，返回（搜索词，标记之后的正文）。
 
-    搜索词取**第一个非空行**：模型偶尔会把 query 写到标记的下一行，那不该
-    变成空搜索词。后面的正文留着，不静默丢。
+    搜索词取标记同一行的剩余部分；同一行没有，就往下取第一个非空行 ——
+    模型偶尔把 query 写到标记的下一行，那不该变成空搜索词。后面的正文
+    留着，不静默丢。
     """
-    stripped = (text or "").strip()
-    if not stripped.startswith(StreamFilter.SEARCH_MARKER):
-        return "", text
-    rest = stripped[len(StreamFilter.SEARCH_MARKER):]
-    lines = [line.strip() for line in rest.splitlines()]
-    query = ""
-    consumed = 0
+    lines = (text or "").splitlines()
     for index, line in enumerate(lines):
-        if line:
-            query = line
-            consumed = index + 1
-            break
-    return query, "\n".join(lines[consumed:]).strip()
+        stripped = line.strip()
+        if not stripped.startswith(StreamFilter.SEARCH_MARKER):
+            continue
+        query = stripped[len(StreamFilter.SEARCH_MARKER):].strip()
+        if not query:
+            for later in lines[index + 1:]:
+                if later.strip():
+                    query = later.strip()
+                    break
+        return query, "\n".join(lines[index + 1:]).strip()
+    return "", text
 
 
 def _toggle_search(messages, alias, current, wanted):
@@ -132,7 +200,7 @@ def _answer(messages, cfg, alias, colors, search_on, settings, rollback=True,
         status = {"started": False}
         try:
             answer, mode, full = _stream_once(
-                messages, cfg, alias, colors, can_search, status)
+                messages, cfg, alias, colors, status)
         except LLMError as exc:
             if status["started"]:
                 sys.stdout.write("\n")
@@ -164,13 +232,20 @@ def _answer(messages, cfg, alias, colors, search_on, settings, rollback=True,
         if mode == StreamMode.SEARCH:
             # 不能搜（关掉了 / 次数用尽）：标记已经压掉，别把 query 当答案回显。
             query, _tail = _split_search(full)
-            if rollback:
+            if answer.strip():
+                # 标记之前已经说了一段回答：它仍然有用，别连用户的提问一起丢掉。
+                print()
+                messages.append({"role": "assistant", "content": answer})
+                if sources:
+                    from ..search import print_sources       # 延迟导入：默认路径不加载
+                    print_sources(alias, sources)
+            elif rollback:
                 messages.pop()
             if search_on:
                 eprint(f'[{alias}] search limit reached for this turn ({settings["max_searches"]}); the model wanted to search: {query}', C.YELLOW)
             else:
                 eprint(f"[{alias}] the model wanted to search ({query}) but autonomous search is off; use {SEARCH_COMMAND} on, or {SEARCH_COMMAND} <query> directly", C.YELLOW)
-            return False
+            return bool(answer.strip())
 
         if not answer.strip():
             if rollback:
